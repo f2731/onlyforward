@@ -21,9 +21,21 @@ const wasi_port = process.env.PORT || 3000;
 const QRCode = require('qrcode');
 
 // -----------------------------------------------------------------------------
+// PROCESS STABILITY HANDLERS (24/7 UPTIME PROTECTION)
+// -----------------------------------------------------------------------------
+process.on('uncaughtException', (err) => {
+    console.error('❌ Uncaught Exception:', err.message);
+});
+
+process.on('unhandledRejection', (reason) => {
+    console.error('❌ Unhandled Rejection:', reason);
+});
+
+// -----------------------------------------------------------------------------
 // SESSION STATE
 // -----------------------------------------------------------------------------
 const sessions = new Map();
+let serverStarted = false;
 
 // Middleware
 wasi_app.use(express.json());
@@ -42,14 +54,53 @@ setInterval(() => {
 }, 30 * 60 * 1000);
 
 // -----------------------------------------------------------------------------
-// AUTO FORWARD CONFIGURATION
+// TARGET JIDS CONFIGURATION
 // -----------------------------------------------------------------------------
-function getSourceJids() {
-    return process.env.SOURCE_JIDS ? process.env.SOURCE_JIDS.split(',').map(id => id.trim()).filter(Boolean) : [];
+function getTargetJids() {
+    return process.env.TARGET_JIDS
+        ? process.env.TARGET_JIDS.split(',').map(id => id.trim()).filter(Boolean)
+        : [];
 }
 
-function getTargetJids() {
-    return process.env.TARGET_JIDS ? process.env.TARGET_JIDS.split(',').map(id => id.trim()).filter(Boolean) : [];
+// -----------------------------------------------------------------------------
+// HELPER FUNCTIONS FOR UNIVERSAL FORWARDING
+// -----------------------------------------------------------------------------
+function unwrapMessageContent(rawMsg) {
+    let current = rawMsg;
+    while (
+        current?.ephemeralMessage?.message ||
+        current?.viewOnceMessageV2?.message ||
+        current?.viewOnceMessageV2Extension?.message ||
+        current?.viewOnceMessage?.message ||
+        current?.documentWithCaptionMessage?.message ||
+        current?.editedMessage?.message
+    ) {
+        current =
+            current.ephemeralMessage?.message ||
+            current.viewOnceMessageV2?.message ||
+            current.viewOnceMessageV2Extension?.message ||
+            current.viewOnceMessage?.message ||
+            current.documentWithCaptionMessage?.message ||
+            current.editedMessage?.message;
+    }
+    return current;
+}
+
+function cleanAllContextInfo(obj) {
+    if (!obj || typeof obj !== 'object') return obj;
+    if (obj.contextInfo) {
+        delete obj.contextInfo.forwardingScore;
+        delete obj.contextInfo.isForwarded;
+        delete obj.contextInfo.participant;
+        delete obj.contextInfo.stanzaId;
+        delete obj.contextInfo.quotedMessage;
+    }
+    for (const key of Object.keys(obj)) {
+        if (typeof obj[key] === 'object') {
+            cleanAllContextInfo(obj[key]);
+        }
+    }
+    return obj;
 }
 
 // -----------------------------------------------------------------------------
@@ -64,8 +115,11 @@ async function startSession(sessionId) {
         }
 
         if (existing.sock) {
-            existing.sock.ev.removeAllListeners('connection.update');
-            existing.sock.end(undefined);
+            try {
+                existing.sock.ev.removeAllListeners('connection.update');
+                existing.sock.ev.removeAllListeners('messages.upsert');
+                existing.sock.end(undefined);
+            } catch (_) {}
             sessions.delete(sessionId);
         }
     }
@@ -93,8 +147,9 @@ async function startSession(sessionId) {
 
         if (connection === 'close') {
             sessionState.isConnected = false;
-            const statusCode = (lastDisconnect?.error instanceof Boom) ?
-                lastDisconnect.error.output.statusCode : 500;
+            const statusCode = (lastDisconnect?.error instanceof Boom)
+                ? lastDisconnect.error.output.statusCode
+                : 500;
 
             const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== 440;
 
@@ -113,214 +168,96 @@ async function startSession(sessionId) {
 
     wasi_sock.ev.on('creds.update', saveCreds);
 
-    const cleanJid = (id) => id ? id.split(':')[0].trim() : '';
-
     wasi_sock.ev.on('messages.upsert', async wasi_m => {
         try {
             const wasi_msg = wasi_m.messages[0];
             if (!wasi_msg || !wasi_msg.message) return;
 
             const rawFrom = wasi_msg.key.remoteJid;
-            const cleanFrom = cleanJid(rawFrom);
-            const msgContent = wasi_msg.message;
+            const msgContent = unwrapMessageContent(wasi_msg.message);
 
             const msgText = (
-                msgContent.conversation || 
-                msgContent.extendedTextMessage?.text || 
-                msgContent.imageMessage?.caption || 
-                msgContent.videoMessage?.caption || 
-                msgContent.documentMessage?.caption ||
+                msgContent?.conversation ||
+                msgContent?.extendedTextMessage?.text ||
+                msgContent?.imageMessage?.caption ||
+                msgContent?.videoMessage?.caption ||
+                msgContent?.documentMessage?.caption ||
                 ''
             ).trim();
 
-            // 1. PING COMMAND
-            if (msgText.toLowerCase() === '!ping') {
-                await wasi_sock.sendMessage(rawFrom, { text: '⚡ Raju AutoForward Bot Online!' }, { quoted: wasi_msg });
-                return;
-            }
-
-            // 2. JID COMMAND
-            if (msgText.toLowerCase() === '!jid') {
-                await wasi_sock.sendMessage(rawFrom, { text: `📍 JID: ${rawFrom}` }, { quoted: wasi_msg });
-                return;
-            }
-            
-            // 3. ALL GROUPS LIST
-            if (msgText.toLowerCase() === '!gjid') {
-                try {
-                    const getGroups = await wasi_sock.groupFetchAllParticipating();
-                    const groups = Object.values(getGroups);
-
-                    if (groups.length === 0) {
-                        await wasi_sock.sendMessage(rawFrom, { text: '❌ Koi group ya community nahi mili.' }, { quoted: wasi_msg });
-                        return;
-                    }
-
-                    let txt = '📌 *Groups List:*\n\n';
-                    groups.forEach((g, i) => {
-                        const isComm = g.isCommunity || g.isCommunityAnnounce ? 'Community' : 'Group';
-                        txt += `${i + 1}. 📲 *${g.subject}*\n👥 Members: ${g.participants ? g.participants.length : 'N/A'}\n🆔 : \`${g.id}\`\n📝 Type: ${isComm}\n__________________\n\n`;
-                    });
-
-                    await wasi_sock.sendMessage(rawFrom, { text: txt }, { quoted: wasi_msg });
-                } catch (err) {
-                    await wasi_sock.sendMessage(rawFrom, { text: `❌ Error: ${err.message}` }, { quoted: wasi_msg });
-                }
-                return;
-            }
-
-            // 4. JOIN GROUP COMMAND
-            if (msgText.toLowerCase() === '!join') {
-                try {
-                    const quotedMsg = msgContent.extendedTextMessage?.contextInfo?.quotedMessage;
-                    const quotedText = quotedMsg?.conversation || quotedMsg?.extendedTextMessage?.text || quotedMsg?.imageMessage?.caption || '';
-                    const match = quotedText.match(/chat\.whatsapp\.com\/([0-9A-Za-z]{20,24})/);
-                    
-                    if (!match) {
-                        await wasi_sock.sendMessage(rawFrom, { text: '❌ Bara-e-karam kisi aisay message کو reply karein jis mein WhatsApp group ka link ho!' }, { quoted: wasi_msg });
-                        return;
-                    }
-
-                    const res = await wasi_sock.groupAcceptInvite(match[1]);
-                    await wasi_sock.sendMessage(rawFrom, { text: `✅ Kamyabi se group join kar liya gaya hai! (ID: ${res})` }, { quoted: wasi_msg });
-                } catch (err) {
-                    await wasi_sock.sendMessage(rawFrom, { text: `❌ Group join karne mein nakami: ${err.message}` }, { quoted: wasi_msg });
-                }
-                return;
-            }
-
-            // 5. MANUAL FORWARD COMMAND (!forward) - UPDATED FOR DOCUMENTS & MEDIA
+            // ONLY !forward COMMAND (FORWARDS EVERY TYPE OF MESSAGE/MEDIA)
             if (msgText.toLowerCase().startsWith('!forward')) {
                 try {
-                    const quotedMsg = msgContent.extendedTextMessage?.contextInfo?.quotedMessage;
-                    if (!quotedMsg) {
-                        await wasi_sock.sendMessage(rawFrom, { text: '❌ Bara-e-karam us message ko reply karke !forward likhen jo aap bhejwana chahte hain!' }, { quoted: wasi_msg });
+                    const contextInfo = msgContent?.extendedTextMessage?.contextInfo;
+                    const quotedRaw = contextInfo?.quotedMessage;
+
+                    if (!quotedRaw) {
+                        await wasi_sock.sendMessage(
+                            rawFrom,
+                            { text: '❌ براہِ کرم اس میسج/فائل کو ریپلائی کر کے !forward لکھیں جو آپ فارورڈ کرنا چاہتے ہیں۔' },
+                            { quoted: wasi_msg }
+                        );
                         return;
                     }
 
-                    let forwardContent = JSON.parse(JSON.stringify(quotedMsg));
-                    if (forwardContent.viewOnceMessageV2) {
-                        forwardContent = forwardContent.viewOnceMessageV2.message;
-                    } else if (forwardContent.viewOnceMessage) {
-                        forwardContent = forwardContent.viewOnceMessage.message;
-                    } else if (forwardContent.documentWithCaptionMessage) {
-                        forwardContent = forwardContent.documentWithCaptionMessage.message;
-                    }
+                    const unwrappedQuoted = unwrapMessageContent(quotedRaw);
+                    const forwardContent = cleanAllContextInfo(JSON.parse(JSON.stringify(unwrappedQuoted)));
 
-                    const args = msgText.split(' ');
+                    const args = msgText.trim().split(/\s+/);
                     let targetList = [];
 
                     if (args.length > 1 && args[1].includes('@')) {
-                        targetList = [args[1].trim()];
+                        targetList = args.slice(1).filter(id => id.includes('@')).map(id => id.trim());
                     } else {
                         targetList = getTargetJids();
                     }
 
                     if (targetList.length === 0) {
-                        await wasi_sock.sendMessage(rawFrom, { text: '❌ Koi target JID configure nahi hai!' }, { quoted: wasi_msg });
+                        await wasi_sock.sendMessage(
+                            rawFrom,
+                            { text: '❌ کوئی ٹارگٹ JID کنفیگر نہیں ہے! (`TARGET_JIDS` سیٹ کریں یا `!forward target@g.us` لکھیں)' },
+                            { quoted: wasi_msg }
+                        );
                         return;
                     }
 
                     let successCount = 0;
                     for (const targetJid of targetList) {
-                        try {
-                            let finalPayload = JSON.parse(JSON.stringify(forwardContent));
-                            
-                            const messageTypes = ['conversation', 'extendedTextMessage', 'imageMessage', 'videoMessage', 'documentMessage', 'audioMessage', 'stickerMessage'];
-                            for (const type of messageTypes) {
-                                if (finalPayload[type]?.contextInfo) {
-                                    delete finalPayload[type].contextInfo.forwardingScore;
-                                    delete finalPayload[type].contextInfo.isForwarded;
-                                    finalPayload[type].contextInfo.participant = "Raju Boss +923071782626";
-                                }
+                        for (let attempt = 1; attempt <= 2; attempt++) {
+                            try {
+                                await wasi_sock.relayMessage(targetJid, forwardContent, {});
+                                successCount++;
+                                break;
+                            } catch (mediaErr) {
+                                console.error(`Forward attempt ${attempt} error for ${targetJid}:`, mediaErr.message);
+                                if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 1000));
                             }
-
-                            await wasi_sock.relayMessage(targetJid, finalPayload, { messageId: wasi_msg.key.id });
-                            successCount++;
-                        } catch (mediaErr) {
-                            console.error(`Forward error for ${targetJid}:`, mediaErr.message);
                         }
-                        await new Promise(resolve => setTimeout(resolve, 800));
+                        await new Promise(resolve => setTimeout(resolve, 400));
                     }
 
                     if (successCount > 0) {
-                        await wasi_sock.sendMessage(rawFrom, { text: '✅ Message (Document/Media) kamyabi se forward kar diya gaya hai!' }, { quoted: wasi_msg });
+                        await wasi_sock.sendMessage(
+                            rawFrom,
+                            { text: `✅ کامیابی سے ${successCount} ٹارگٹ پر فارورڈ کر دیا گیا ہے!` },
+                            { quoted: wasi_msg }
+                        );
                     } else {
-                        await wasi_sock.sendMessage(rawFrom, { text: '❌ Message forward nahi ho saka. Console log check karein.' }, { quoted: wasi_msg });
+                        await wasi_sock.sendMessage(
+                            rawFrom,
+                            { text: '❌ فارورڈ نہیں ہو سکا۔ کنسول لاگ چیک کریں۔' },
+                            { quoted: wasi_msg }
+                        );
                     }
                 } catch (err) {
-                    await wasi_sock.sendMessage(rawFrom, { text: `❌ Forward karne mein nakami: ${err.message}` }, { quoted: wasi_msg });
-                }
-                return;
-            }
-             
-            // =========================================================================
-            // ⚡ FORWARD TYPE FILTERING LOGIC (VIDEO, IMAGE, DOCUMENT & ALBUM ALLOWED)
-            // =========================================================================
-            const sourceList = getSourceJids().map(id => cleanJid(id));
-            if (sourceList.length > 0 && sourceList[0] !== '' && !sourceList.some(src => cleanFrom.includes(src))) return;
-
-            const targetList = getTargetJids().map(id => id.trim()).filter(Boolean);
-            if (targetList.length === 0) return;
-
-            const allowedTypes = (process.env.FORWARD_TYPES || 'video,image,document')
-                .toLowerCase()
-                .split(',')
-                .map(t => t.trim());
-
-            const isVideo = !!(msgContent.videoMessage || msgContent.ephemeralMessage?.message?.videoMessage || msgContent.viewOnceMessage?.message?.videoMessage || msgContent.viewOnceMessageV2?.message?.videoMessage);
-            const isImage = !!(msgContent.imageMessage || msgContent.ephemeralMessage?.message?.imageMessage || msgContent.viewOnceMessage?.message?.imageMessage || msgContent.viewOnceMessageV2?.message?.imageMessage);
-            const isDocument = !!(msgContent.documentMessage || msgContent.ephemeralMessage?.message?.documentMessage);
-            const isText = !!(msgContent.conversation || msgContent.extendedTextMessage);
-            const isSticker = !!(msgContent.stickerMessage);
-            
-            // البم اور ملٹی میڈیا پروٹیکشن
-            const isAlbum = !!(msgContent.groupInviteMessage || msgContent.pollCreationMessage || msgContent.buttonsMessage || msgContent.templateMessage || msgContent.listMessage || msgContent.reactionMessage || msgContent.albumMessage || msgContent.imageMessage?.isViewOnce || msgContent.videoMessage?.contextInfo || msgContent.ephemeralMessage);
-
-            let shouldForward = false;
-            if (isVideo && allowedTypes.includes('video')) shouldForward = true;
-            if (isImage && allowedTypes.includes('image')) shouldForward = true;
-            if (isDocument && allowedTypes.includes('document')) shouldForward = true;
-            if (isText && allowedTypes.includes('text')) shouldForward = true;
-            if (isSticker && allowedTypes.includes('sticker')) shouldForward = true;
-            if (isAlbum) shouldForward = true;
-
-            if (shouldForward) {
-                for (const targetJid of targetList) {
-                    for (let attempt = 1; attempt <= 3; attempt++) {
-                        try {
-                            let cleanMessage = JSON.parse(JSON.stringify(wasi_msg.message));
-
-                            const cleanContext = (obj) => {
-                                if (!obj || typeof obj !== 'object') return;
-                                if (obj.contextInfo) {
-                                    delete obj.contextInfo.forwardingScore;
-                                    delete obj.contextInfo.isForwarded;
-                                    obj.contextInfo.participant = "Raju Boss +923071782626";
-                                }
-                                for (let key of Object.keys(obj)) {
-                                    if (typeof obj[key] === 'object') {
-                                        cleanContext(obj[key]);
-                                    }
-                                }
-                            };
-                            cleanContext(cleanMessage);
-
-                            // البم اور بڑی فائلوں کے لیے براہ راست relayMessage استعمال کریں تاکہ سیکنڈوں میں جائے
-                            await wasi_sock.relayMessage(targetJid, cleanMessage, { messageId: wasi_msg.key.id });
-
-                            console.log(`[+] Album/Media forwarded successfully to ${targetJid}`);
-                            break;
-                        } catch (err) {
-                            console.error(`[!] Attempt ${attempt} failed for ${targetJid}:`, err.message);
-                            if (attempt < 3) await new Promise(res => setTimeout(res, 2000));
-                        }
-                    }
-                    
-                    await new Promise(res => setTimeout(res, 1000));
+                    console.error('Forward Command Error:', err);
+                    await wasi_sock.sendMessage(
+                        rawFrom,
+                        { text: `❌ فارورڈ کرنے میں ناکامی: ${err.message}` },
+                        { quoted: wasi_msg }
+                    );
                 }
             }
-
         } catch (e) {
             console.error('❌ General Error:', e.message);
         }
@@ -366,7 +303,7 @@ wasi_app.post('/api/restart', async (req, res) => {
             if (session.sock) { try { session.sock.end(undefined); } catch (e) {} }
         }
         sessions.clear();
-        setTimeout(() => { main().catch(err => console.error(err)); }, 1000);
+        setTimeout(() => { startSession(config.sessionId || 'wasi_session').catch(err => console.error(err)); }, 1000);
         res.json({ success: true, message: 'Bot restarting...' });
     } catch (error) {
         res.status(500).json({ success: false, error: error.message });
@@ -377,13 +314,13 @@ wasi_app.post('/api/logout', async (req, res) => {
     try {
         const sessionId = req.query.sessionId || config.sessionId || 'wasi_session';
         const session = sessions.get(sessionId);
-        
+
         if (session && session.sock) {
             try { await session.sock.logout(); } catch (e) {}
             sessions.delete(sessionId);
             await wasi_clearSession(sessionId);
         }
-        
+
         res.json({ success: true, message: 'Logged out successfully' });
     } catch (error) {
         console.error('Logout error:', error);
@@ -413,9 +350,11 @@ wasi_app.get('/api/health', async (req, res) => {
 // SERVER START
 // -----------------------------------------------------------------------------
 function wasi_startServer() {
+    if (serverStarted) return;
+    serverStarted = true;
     wasi_app.listen(wasi_port, () => {
         console.log(`🌐 Server running on port ${wasi_port}`);
-        console.log(`🤖 Bot Commands active: !ping, !jid, !gjid, !join, !forward`);
+        console.log(`🤖 Universal !forward Command Active!`);
     });
 }
 
@@ -427,10 +366,9 @@ async function main() {
         await wasi_connectDatabase(config.mongoDbUrl);
     }
 
+    wasi_startServer();
     const sessionId = config.sessionId || 'wasi_session';
     await startSession(sessionId);
-
-    wasi_startServer();
 }
 
 main().catch(err => console.error('Main startup error:', err));
