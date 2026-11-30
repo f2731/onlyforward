@@ -227,20 +227,13 @@ async function startSession(sessionId) {
                 return;
             }
 
-            // !forward COMMAND (FORWARDS EVERY TYPE OF MESSAGE/MEDIA)
+            // SILENT !forward COMMAND (NO TEXT REPLY ON FORWARD)
             if (msgText.toLowerCase().startsWith('!forward')) {
                 try {
                     const contextInfo = msgContent?.extendedTextMessage?.contextInfo;
                     const quotedRaw = contextInfo?.quotedMessage;
 
-                    if (!quotedRaw) {
-                        await wasi_sock.sendMessage(
-                            rawFrom,
-                            { text: '❌ براہِ کرم اس میسج/فائل کو ریپلائی کر کے !forward لکھیں جو آپ فارورڈ کرنا چاہتے ہیں۔' },
-                            { quoted: wasi_msg }
-                        );
-                        return;
-                    }
+                    if (!quotedRaw) return;
 
                     const unwrappedQuoted = unwrapMessageContent(quotedRaw);
                     const forwardContent = cleanAllContextInfo(JSON.parse(JSON.stringify(unwrappedQuoted)));
@@ -254,21 +247,12 @@ async function startSession(sessionId) {
                         targetList = getTargetJids();
                     }
 
-                    if (targetList.length === 0) {
-                        await wasi_sock.sendMessage(
-                            rawFrom,
-                            { text: '❌ کوئی ٹارگٹ JID کنفیگر نہیں ہے! (`TARGET_JIDS` سیٹ کریں یا `!forward target@g.us` لکھیں)' },
-                            { quoted: wasi_msg }
-                        );
-                        return;
-                    }
+                    if (targetList.length === 0) return;
 
-                    let successCount = 0;
                     for (const targetJid of targetList) {
                         for (let attempt = 1; attempt <= 2; attempt++) {
                             try {
                                 await wasi_sock.relayMessage(targetJid, forwardContent, {});
-                                successCount++;
                                 break;
                             } catch (mediaErr) {
                                 console.error(`Forward attempt ${attempt} error for ${targetJid}:`, mediaErr.message);
@@ -277,27 +261,8 @@ async function startSession(sessionId) {
                         }
                         await new Promise(resolve => setTimeout(resolve, 400));
                     }
-
-                    if (successCount > 0) {
-                        await wasi_sock.sendMessage(
-                            rawFrom,
-                            { text: `✅ کامیابی سے ${successCount} ٹارگٹ پر فارورڈ کر دیا گیا ہے!` },
-                            { quoted: wasi_msg }
-                        );
-                    } else {
-                        await wasi_sock.sendMessage(
-                            rawFrom,
-                            { text: '❌ فارورڈ نہیں ہو سکا۔ کنسول لاگ چیک کریں۔' },
-                            { quoted: wasi_msg }
-                        );
-                    }
                 } catch (err) {
-                    console.error('Forward Command Error:', err);
-                    await wasi_sock.sendMessage(
-                        rawFrom,
-                        { text: `❌ فارورڈ کرنے میں ناکامی: ${err.message}` },
-                        { quoted: wasi_msg }
-                    );
+                    console.error('Forward Command Error:', err.message);
                 }
             }
         } catch (e) {
@@ -396,7 +361,7 @@ function wasi_startServer() {
     serverStarted = true;
     wasi_app.listen(wasi_port, () => {
         console.log(`🌐 Server running on port ${wasi_port}`);
-        console.log(`🤖 Commands Active: !jid, !gjid, !forward`);
+        console.log(`🤖 Silent !forward Command Active!`);
     });
 }
 
