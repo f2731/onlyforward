@@ -185,7 +185,49 @@ async function startSession(sessionId) {
                 ''
             ).trim();
 
-            // ONLY !forward COMMAND (FORWARDS EVERY TYPE OF MESSAGE/MEDIA)
+            // !jid COMMAND - CURRENT CHAT / GROUP JID
+            if (msgText.toLowerCase() === '!jid') {
+                await wasi_sock.sendMessage(
+                    rawFrom,
+                    { text: `📍 JID: ${rawFrom}` },
+                    { quoted: wasi_msg }
+                );
+                return;
+            }
+
+            // !gjid COMMAND - ALL GROUPS & COMMUNITIES JID LIST
+            if (msgText.toLowerCase() === '!gjid') {
+                try {
+                    const getGroups = await wasi_sock.groupFetchAllParticipating();
+                    const groups = Object.values(getGroups);
+
+                    if (groups.length === 0) {
+                        await wasi_sock.sendMessage(
+                            rawFrom,
+                            { text: '❌ کوئی گروپ یا کمیونٹی نہیں ملی۔' },
+                            { quoted: wasi_msg }
+                        );
+                        return;
+                    }
+
+                    let txt = '📌 *Groups List:*\n\n';
+                    groups.forEach((g, i) => {
+                        const isComm = g.isCommunity || g.isCommunityAnnounce ? 'Community' : 'Group';
+                        txt += `${i + 1}. 📲 *${g.subject || 'Unnamed Group'}*\n👥 Members: ${g.participants ? g.participants.length : 'N/A'}\n🆔 : \`${g.id}\`\n📝 Type: ${isComm}\n__________________\n\n`;
+                    });
+
+                    await wasi_sock.sendMessage(rawFrom, { text: txt }, { quoted: wasi_msg });
+                } catch (err) {
+                    await wasi_sock.sendMessage(
+                        rawFrom,
+                        { text: `❌ گروپس کی لسٹ لانے میں ایرر: ${err.message}` },
+                        { quoted: wasi_msg }
+                    );
+                }
+                return;
+            }
+
+            // !forward COMMAND (FORWARDS EVERY TYPE OF MESSAGE/MEDIA)
             if (msgText.toLowerCase().startsWith('!forward')) {
                 try {
                     const contextInfo = msgContent?.extendedTextMessage?.contextInfo;
@@ -354,7 +396,7 @@ function wasi_startServer() {
     serverStarted = true;
     wasi_app.listen(wasi_port, () => {
         console.log(`🌐 Server running on port ${wasi_port}`);
-        console.log(`🤖 Universal !forward Command Active!`);
+        console.log(`🤖 Commands Active: !jid, !gjid, !forward`);
     });
 }
 
